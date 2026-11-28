@@ -1,6 +1,23 @@
 " Vim global plugin for rendering the buffer list in the tabline
 " Licence:     The MIT License (MIT)
-" Commit:      $Format:%H$
+" Commit:      6cdb6ae69a0dbccbed5683adfe79be810df6d661
+"
+" Local modification notes (2026-11-28):
+" - Tested with gvim (9.0.1-224).
+"   This Vim has no tablineat feature, so the original plugin blocked clicks.
+" - Added getmousepos() / <LeftMouse> expression mappings for Normal, Insert,
+"   and Visual mode. <Cmd> defers buffer switching until outside textlock.
+"   Vim may associate tabline clicks with the window below (winrow = 0).
+" - Hit targets use the final clipped labels. Empty tabline clicks are ignored;
+"   clicks elsewhere pass through, and existing mouse mappings are preserved.
+"   Multiple tab pages retain the native tabline; Neovim retains its callbacks.
+" - Enabled buffer-number prefixes in ~/.vimrc: let g:buftabline_numbers = 1.
+"   These are the buffer IDs shown by :ls, not consecutive display ordinals.
+" - Escape literal % only when formatting the tabline, to keep click columns
+"   aligned. Fixed remaining-width calculation when both edges clip one label.
+" - Verified GUI mouse switching, body clicks, numbering after buffer deletion,
+"   clipped labels, literal %, existing mappings, and plugin reloading.
+"
 " {{{ Copyright (c) 2015 Aristotle Pagaltzis <pagaltzis@gmx.de>
 " 
 " Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -59,6 +76,41 @@ let s:dirsep = fnamemodify(getcwd(),':p')[-1:]
 let s:centerbuf = winbufnr(0)
 let s:tablineat = has('tablineat')
 let s:sid = s:SID() | delfunction s:SID
+let s:click_targets = []
+
+" Vim has no %N@function@ tabline callbacks. Defer :buffer until the
+" expression mapping has finished, so it runs outside textlock.
+function! buftabline#mouse_click() abort
+	if &tabline !=# '%!buftabline#render()' || &showtabline != 2 || tabpagenr('$') != 1
+		return "\<LeftMouse>"
+	endif
+	if has('gui_running') && stridx(&guioptions, 'e') >= 0
+		return "\<LeftMouse>"
+	endif
+	let mouse = getmousepos()
+	" Vim can report the adjacent window ID for the tabline (winrow = 0).
+	if mouse.screenrow != 1 || mouse.winrow > 0
+		return "\<LeftMouse>"
+	endif
+	for target in s:click_targets
+		if target.start <= mouse.screencol && mouse.screencol <= target.end && buflisted(target.num)
+			return "\<Cmd>buffer " . target.num . "\<CR>"
+		endif
+	endfor
+	" Ignore the empty part of the buffer line.
+	return ''
+endfunction
+
+if !s:tablineat && exists('*getmousepos') && has('patch-8.2.1978')
+	for s:mode in ['n', 'i', 'x']
+		" Leave existing user mappings in place; non-tabline clicks pass through.
+		if empty(maparg('<LeftMouse>', s:mode))
+			execute s:mode . 'noremap <silent> <expr> <LeftMouse> buftabline#mouse_click()'
+		endif
+	endfor
+	unlet s:mode
+endif
+
 function! buftabline#render()
 	let show_num = g:buftabline_numbers == 1
 	let show_ord = g:buftabline_numbers == 2
@@ -121,10 +173,11 @@ function! buftabline#render()
 
 	" 2. sum the string lengths for the left and right halves
 	let currentside = lft
-	let lpad_width = strwidth(lpad)
 	for tab in tabs
-		let tab.width = lpad_width + strwidth(tab.pre) + strwidth(tab.label) + 1
-		let tab.label = lpad . tab.pre . substitute(strtrans(tab.label), '%', '%%', 'g') . ' '
+		" Keep display text unescaped until formatting the tabline. A literal
+		" percent occupies one cell, even though the format needs %%.
+		let tab.label = lpad . tab.pre . strtrans(tab.label) . ' '
+		let tab.width = strwidth(tab.label)
 		if centerbuf == tab.num
 			let halfwidth = tab.width / 2
 			let lft.width += halfwidth
@@ -153,7 +206,9 @@ function! buftabline#render()
 			endwhile
 			" then snip at the last one to make it fit
 			let endtab = tabs[side.lasttab]
-			while delta > ( endtab.width - strwidth(strtrans(endtab.label)) )
+			" Both sides may trim the same label; measure its remaining width.
+			let width_before_clip = strwidth(endtab.label)
+			while delta > ( width_before_clip - strwidth(endtab.label) )
 				let endtab.label = substitute(endtab.label, side.cut, '', '')
 			endwhile
 			let endtab.label = substitute(endtab.label, side.cut, side.indicator, '')
@@ -162,10 +217,19 @@ function! buftabline#render()
 
 	if len(tabs) | let tabs[0].label = substitute(tabs[0].label, lpad, ' ', '') | endif
 
+	" Use the final, clipped labels so mouse columns match what is displayed.
+	let s:click_targets = []
+	let col = 1
+	for tab in tabs
+		let width = strwidth(tab.label)
+		call add(s:click_targets, { 'num': tab.num, 'start': col, 'end': col + width - 1 })
+		let col += width
+	endfor
+
 	let swallowclicks = '%'.(1 + tabpagenr('$')).'X'
 	return s:tablineat
-		\ ? join(map(tabs,'"%#BufTabLine".v:val.hilite."#" . "%".v:val.num."@'.s:sid.'switch_buffer@" . strtrans(v:val.label)'),'') . '%#BufTabLineFill#' . swallowclicks
-		\ : swallowclicks . join(map(tabs,'"%#BufTabLine".v:val.hilite."#" . strtrans(v:val.label)'),'') . '%#BufTabLineFill#'
+		\ ? join(map(tabs,'"%#BufTabLine".v:val.hilite."#" . "%".v:val.num."@'.s:sid.'switch_buffer@" . substitute(v:val.label, "%", "%%", "g")'),'') . '%#BufTabLineFill#' . swallowclicks
+		\ : swallowclicks . join(map(tabs,'"%#BufTabLine".v:val.hilite."#" . substitute(v:val.label, "%", "%%", "g")'),'') . '%#BufTabLineFill#'
 endfunction
 
 function! buftabline#update(zombie)
@@ -217,3 +281,4 @@ if v:version < 703
 	exe "delfunction buftabline#render\n" . s:transpile()
 	delfunction s:transpile
 endif
+
